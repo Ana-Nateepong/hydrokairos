@@ -1,3 +1,5 @@
+import { drainageEdges, drainageMessage, inferControlAction, strategyCost } from "./flood-models.mjs";
+
 export const times = [0, 30, 60, 90, 120, 180];
 export const size = 16;
 const count = size ** 2;
@@ -6,7 +8,7 @@ export const defaults = {rain:60, dur:3, canal:2.4, drain:70, pump:80, sens:90};
 const limits = {rain:[10,120], dur:[1,6], canal:[1,4], drain:[30,100], pump:[0,100], sens:[30,100]};
 const labels = ["Soi Chert Wudthakat", "Songprapha Rd", "Don Mueang Airport Rd", "Prem Prachakon Bend", "Wat Don Mueang School"];
 const locations = [[210,150],[420,110],[320,250],[520,215],[120,270]];
-const edges = [[0,1],[0,3],[0,4],[1,2],[1,3],[2,3],[3,4]];
+
 
 export function validate(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new TypeError("Send a scenario object");
@@ -80,18 +82,19 @@ const basin = Array.from({length:count}, (_,i) => {
   return locations.reduce((sum,[px,py],k) => sum + [1,.95,.8,1.25,.58][k] * Math.exp(-((x-px)**2 + (y-py)**2) / 4100), 0);
 });
 
-function rollout(p, action) {
+function rollout(p, action, drainageWeights) {
   const graph = labels.map((_,i) => p.canal * (1.8 + .35 * i));
   let surface = Float64Array.from(basin, v => v * (2 + p.canal));
   const frames = [];
+  const graphFrames = [];
   let energy = 0, burden = 0;
   for (let step = 0; step <= 6; step++) {
     if (step) {
       const rainFactor = Math.max(0, 1 - Math.abs(step - Math.min(3,p.dur)) / (p.dur + 1));
       // One round of drainage-network message passing, followed by surface exchange.
       const transfer = graph.map(() => 0);
-      for (const [a,b] of edges) {
-        const flow = .09 * (graph[a] - graph[b]);
+      for (const [edgeIndex, [a,b]] of drainageEdges.entries()) {
+        const flow = drainageMessage(edgeIndex, graph[a] - graph[b], drainageWeights);
         transfer[a] -= flow;
         transfer[b] += flow;
       }
@@ -108,9 +111,12 @@ function rollout(p, action) {
       energy += action.pump * p.pump / 100 * 35;
       burden += surface.reduce((total,v) => total + Math.max(0,v - 10) * .5, 0);
     }
-    if (times.includes(step * 30)) frames.push(Array.from(surface,v => +v.toFixed(1)));
+    if (times.includes(step * 30)) {
+      frames.push(Array.from(surface,v => +v.toFixed(1)));
+      graphFrames.push(graph.map(value => +value.toFixed(1)));
+    }
   }
-  return {frames, energy:Math.round(energy), burden:Math.round(burden), peak:Math.round(Math.max(...frames.flat()))};
+  return {frames, graphFrames, energy:Math.round(energy), burden:Math.round(burden), peak:Math.round(Math.max(...frames.flat()))};
 }
 
 const routes = [
@@ -118,7 +124,8 @@ const routes = [
   {name:"Airport Road corridor", nodes:[0,2,4]}
 ];
 
-export function forecast(p) {
+export function* forecastStages(p, { drainageWeights, controlExamples } = {}) {
+  const storm = p;
   const missing = Math.round(18 * (100-p.sens)/100);
   const samples = Array.from({length:18}, (_, i) => ({
     id:`DM-S${String(i+1).padStart(2,"0")}`,
@@ -133,24 +140,57 @@ export function forecast(p) {
     return {...sample, canal:+canal.toFixed(2)};
   });
   p = {...p, canal:telemetry.reduce((sum,sample) => sum + sample.canal,0) / telemetry.length};
-  const candidates = [{name:"No intervention",pump:0,gate:0},{name:"Current strategy",pump:.5,gate:.4},{name:"Early pumping",pump:1,gate:.4},{name:"Early gate opening",pump:.5,gate:.8},{name:"Combined response",pump:1,gate:.8}].map(action => ({...action,...rollout(p,action)}));
-  const baseline = candidates[1];
-  const recommendation = [...candidates].sort((a,b) => a.burden + a.energy * 2 - b.burden - b.energy * 2)[0];
-  const uncertainty = +(4 + (100 - p.sens) * .14).toFixed(1);
+  yield {telemetry, imputedSensors:missing, canal:p.canal};
+
+  const actions = [
+    {name:"No intervention",pump:0,gate:0},
+    {name:"Current strategy",pump:.5,gate:.4},
+    {name:"Early pumping",pump:1,gate:.4},
+    {name:"Early gate opening",pump:.5,gate:.8},
+    {name:"Combined response",pump:1,gate:.8}
+  ];
+  const current = actions[1];
+  const baseline = {...current,...rollout(p,current,drainageWeights)};
   const hotspots = labels.map((name,i) => ({
-    id:`H${i+1}`, name,
+    id:`H${i+1}`, name, cell:nodeIndex[i],
     depths:baseline.frames.map(frame => frame[nodeIndex[i]]),
     loss:Math.round(Math.max(0, Math.max(...baseline.frames.map(frame => frame[nodeIndex[i]])) - 10) * 250)
   }));
-  const canalEffect = Math.max(0, baseline.burden - rollout({...p,canal:1.5},baseline).burden);
-  const pumpEffect = Math.max(0, baseline.burden - rollout({...p,pump:100},baseline).burden);
+  yield {size,times,frames:baseline.frames,graphFrames:baseline.graphFrames,peak:baseline.peak,hotspots};
+
+  const policyIndex = inferControlAction(storm, controlExamples);
+  const candidates = actions.map(action => action === current ? baseline : {...action,...rollout(p,action,drainageWeights)});
+  const bestSimulated = [...candidates].sort((a,b) => strategyCost(a) - strategyCost(b))[0];
+
+  const policyChoice = policyIndex === null ? bestSimulated : candidates[policyIndex];
+  const heldCurrent = strategyCost(policyChoice) > strategyCost(baseline);
+  const recommendation = heldCurrent ? baseline : policyChoice;
+  const policy = { proposal:policyChoice.name, bestSimulated:bestSimulated.name, heldCurrent };
+  const scenarios = candidates.map(({name,pump,gate,energy,burden,peak}) => ({name,pump,gate,energy,burden,peak}));
+  yield {scenarios,policy,recommended:recommendation.name};
+
+  const uncertainty = +(4 + (100 - p.sens) * .14).toFixed(1);
+  const canalEffect = Math.max(0, baseline.burden - rollout({...p,canal:1.5},baseline,drainageWeights).burden);
+  const pumpEffect = Math.max(0, baseline.burden - rollout({...p,pump:100},baseline,drainageWeights).burden);
   const total = canalEffect + pumpEffect;
   return {
-    mode:"synthetic", model:"Spectral surface operator + drainage graph", size, times, frames:baseline.frames,
+    mode:"synthetic", model:"Learned spectral surface operator + learned drainage graph", size, times, frames:baseline.frames, graphFrames:baseline.graphFrames,
     hotspots, uncertainty, imputedSensors:missing, telemetry,
     routes:routes.map(route => ({name:route.name, depths:times.map((_,i) => Math.max(...route.nodes.map(n => hotspots[n].depths[i])))})),
     drivers:total ? {canal:Math.round(100 * canalEffect / total), pump:100 - Math.round(100 * canalEffect / total)} : null,
-    scenarios:candidates.map(({name,pump,gate,energy,burden,peak}) => ({name,pump,gate,energy,burden,peak})),
+    scenarios, policy,
     recommended:recommendation.name
   };
 }
+
+
+export function forecast(p, modelOptions) {
+  const stages = forecastStages(p, modelOptions);
+  let step = stages.next();
+  while (!step.done) step = stages.next();
+  return step.value;
+}
+
+
+
+
